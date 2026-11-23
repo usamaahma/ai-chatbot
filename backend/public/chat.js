@@ -20,7 +20,8 @@
       return decodeURIComponent(slug).replace(/[-_]+/g, ' ').replace(/\bcbd\b/i, 'CBD').trim();
     } catch (e) { return null; }
   }
-  var PRODUCT = productFromUrl(PAGE_URL) || 'custom printed boxes';
+  var PAGE_PRODUCT = productFromUrl(PAGE_URL);
+  var PRODUCT = PAGE_PRODUCT || 'custom printed boxes';
 
   // Visitor ID from widget.js (kept on the customer's site). Opened directly
   // without the widget, fall back to this page's own storage.
@@ -37,13 +38,30 @@
   var RETURNING = false; // set by resume(): this visitor has chatted before
 
   // Greeting as separate lines -> separate bubbles, like a live rep typing.
+  var VISITOR_NAME = '';
   function greetingFor(name) {
+    VISITOR_NAME = name || '';
     var hello = RETURNING
       ? (name ? 'Hi ' + name + ', welcome back' : 'Welcome back, ' + AGENT_NAME + ' this side')
       : (name ? 'Hi ' + name : 'Hi there, ' + AGENT_NAME + ' this side');
     return hello + '\nLooking for ' + PRODUCT + '?\nI am live here to assist you. Lets chat';
   }
   var GREETING = params.get('greeting') || greetingFor('');
+
+  // ---------- popup next to the closed chat button ----------
+  // While the chat is closed, widget.js shows these as a small message bubble
+  // above the chat button, so visitors notice the assistant is talking to them.
+  function tellParent(msg) {
+    if (window.parent === window || !PARENT_ORIGIN) return;
+    try { window.parent.postMessage(msg, PARENT_ORIGIN); } catch (e) {}
+  }
+  function teaserText() {
+    if (RETURNING) {
+      return 'Welcome back' + (VISITOR_NAME ? ', ' + VISITOR_NAME : '') + '! Need help with your packaging order?';
+    }
+    if (PAGE_PRODUCT) return 'Looking for ' + PAGE_PRODUCT + '? I can help you choose a size and get a quick price quote.';
+    return 'Hi there! Looking for custom packaging? I can help you get a quick price quote.';
+  }
 
   var MUTE_KEY = 'sireprinting:muted';
 
@@ -703,6 +721,7 @@
     var reply = await sendToServer(text);
     hideTyping();
     if (reply != null) {
+      tellParent({ type: 'sireprinting:bot', text: reply });
       speak(forSpeech(reply));
       await addBotMessages(reply);
     }
@@ -723,6 +742,7 @@
     if (chatStarted) return;
     chatStarted = true;
     addBotMessages(GREETING);
+    tellParent({ type: 'sireprinting:teaser', text: teaserText() });
     autosize();
     maybeSpeakGreeting();
   }
@@ -765,6 +785,7 @@
     });
     scrollDown();
     autosize();
+    tellParent({ type: 'sireprinting:teaser', text: 'Welcome back' + (data.visitorName ? ', ' + data.visitorName : '') + '! Want to pick up where we left off?' });
   }
 
   window.addEventListener('message', function (e) {
