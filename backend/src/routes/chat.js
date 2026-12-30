@@ -173,6 +173,7 @@ router.post('/chat', chatLimiter, async (req, res) => {
       convo.pageUrl = pageUrl.slice(0, 500);
     }
 
+    if (req.body?.contactSkipped === true) convo.contactSkipped = true;
     convo.messages.push({ role: 'user', content: message.trim() });
 
     const history = convo.messages.map((m) => ({ role: m.role, content: m.content }));
@@ -283,7 +284,8 @@ router.post('/chat', chatLimiter, async (req, res) => {
       order: savedOrder ? { id: String(savedOrder._id) } : null,
       showLeadForm: !!showLeadForm,
       // Still no email, and this reply asks for contact details.
-      askContact: !convo.visitor?.email && /\?/.test(reply) && ASKS_CONTACT_RE.test(reply),
+      // (not after they skipped the form: never push it on them again)
+      askContact: !convo.visitor?.email && !convo.contactSkipped && /\?/.test(reply) && ASKS_CONTACT_RE.test(reply),
     });
   } catch (err) {
     console.error('POST /api/chat failed:', err);

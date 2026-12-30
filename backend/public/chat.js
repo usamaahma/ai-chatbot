@@ -353,7 +353,12 @@
       u.onstart = function () { if (head) head.start(line, u.rate); };
       u.onboundary = function (e) { if (head && e.name !== 'sentence') head.sync(e.charIndex); };
       u.onend = next;
-      u.onerror = function () { if (head) head.stop(); setAvatarState(null); done(); };
+      u.onerror = function () {
+        if (head) head.stop();
+        setAvatarState(null);
+        if (elCaption.textContent === 'Speaking') setCaption('');
+        done();
+      };
       synth.speak(u);
     }
     next();
@@ -879,6 +884,7 @@
     if (!callMode) return;
     if (recActive) return;
     if (contactOpen()) return; // the visitor is typing their details
+    if (typingInCall()) { callState = 'typing'; setCallStatus('Type your message below'); return; }
     callState = 'listening';
     try {
       recognition.start();
@@ -1043,9 +1049,12 @@
   // when the assistant asks for them in a voice chat the visitor types them.
   var lastInputVoice = false; // the last message was spoken with the mic button
   var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  var contactSkipped = false; // skipped once: never pop the form up again in this chat
+  var sendSkippedFlag = false; // tell the server with the next message
   function contactOpen() { return !elContact.hidden; }
   function openContactForm() {
-    if (contactOpen() || !elLead.hidden) return;
+    if (contactOpen() || !elLead.hidden || contactSkipped) return;
+    if (document.activeElement === elText) elText.blur();
     // Don't let the mic pick up typing or the room while the form is open.
     if (callMode) { callState = 'form'; setCallStatus('Type your details in the form'); }
     if (recActive) { try { recognition.abort(); } catch (e) {} }
@@ -1055,17 +1064,21 @@
     var first = elContactForm.elements.name.value ? elContactForm.elements.email : elContactForm.elements.name;
     setTimeout(function () { try { first.focus(); } catch (e) {} }, 50);
   }
-  function closeContactForm(resumeCall) {
+  // Skip (or X): say so in the chat like a quick reply, so the assistant answers
+  // kindly (no pressure, they can type it below any time) and moves on.
+  function skipContactForm() {
     if (!contactOpen()) return;
     elContact.hidden = true;
-    if (resumeCall && callMode && callState !== 'speaking') {
-      setCallStatus('Listening…');
-      callListen();
-    }
+    contactSkipped = true;
+    sendSkippedFlag = true;
+    var text = "I'd rather not share my details right now.";
+    if (callMode) { stopSpeaking(); handleCallTurn(text); }
+    else submit(text);
   }
-  $('pb-contact-x').addEventListener('click', function () { closeContactForm(true); });
-  $('pb-contact-skip').addEventListener('click', function () { closeContactForm(true); });
-  elContact.addEventListener('click', function (e) { if (e.target === elContact) closeContactForm(true); });
+  $('pb-contact-x').addEventListener('click', skipContactForm);
+  $('pb-contact-skip').addEventListener('click', skipContactForm);
+  // Clicking outside the form does nothing: it used to close it, and visitors
+  // were left not knowing where to type.
 
   elContactForm.addEventListener('submit', function (e) {
     e.preventDefault();
@@ -1112,7 +1125,35 @@
   elForm.addEventListener('submit', function (e) {
     e.preventDefault();
     var text = elText.value.trim();
-    if (text) submit(text);
+    if (!text) return;
+    if (callMode) {
+      // Typed during a call: the assistant answers out loud and keeps listening.
+      elText.value = '';
+      autosize();
+      if (callState === 'processing') return;
+      stopSpeaking();
+      handleCallTurn(text);
+      return;
+    }
+    submit(text);
+  });
+
+  // In a call, typing pauses the mic (so it doesn't hear the keyboard or the
+  // room); it listens again when they leave the box without sending.
+  function typingInCall() { return callMode && document.activeElement === elText; }
+  elText.addEventListener('focus', function () {
+    if (!callMode) return;
+    if (recActive || callState === 'listening') {
+      callState = 'typing';
+      try { recognition.abort(); } catch (x) {}
+    }
+    if (callState !== 'speaking' && callState !== 'processing') setCallStatus('Type your message below');
+  });
+  elText.addEventListener('blur', function () {
+    setTimeout(function () {
+      if (!callMode || document.activeElement === elText || contactOpen()) return;
+      if (callState === 'typing' || callState === 'form') { setCallStatus('Listening…'); callListen(); }
+    }, 200);
   });
 
   // ---------- server call ----------
@@ -1134,6 +1175,7 @@
           language: navigator.language,
           pageUrl: PAGE_URL || undefined,
           contactForm: contactForm || undefined,
+          contactSkipped: sendSkippedFlag || undefined,
         }),
       });
       var data = await res.json();
@@ -1149,6 +1191,7 @@
       }
       if (data.showLeadForm) setTimeout(openLeadForm, 400);
       askContact = !!data.askContact;
+      sendSkippedFlag = false;
       return data.reply || '';
     } catch (err) {
       showError('Cannot reach the assistant. Check your connection and try again.');

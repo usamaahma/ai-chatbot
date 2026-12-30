@@ -32,6 +32,7 @@ const conversationSchema = new mongoose.Schema(
     },
     messages: { type: [messageSchema], default: [] },
     hasOrder: { type: Boolean, default: false },
+    contactSkipped: { type: Boolean, default: false }, // visitor skipped the contact details form
     lastActivityAt: { type: Date, default: Date.now, index: true },
   },
   { timestamps: true }

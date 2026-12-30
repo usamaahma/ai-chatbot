@@ -260,10 +260,14 @@ body.pb-muted .pb-i-unmuted { display: none; }
 }
 
 /* ---------- voice call mode ---------- */
-.pb.pb-call .pb-messages,
-.pb.pb-call .pb-input,
-.pb.pb-call .pb-error,
-.pb.pb-call .pb-foot { display: none; }
+.pb.pb-call .pb-foot,
+.pb.pb-call .pb-mic { display: none; }
+/* In a call the visitor can still read the chat and type (e.g. an email):
+   avatar, then call controls, then the last messages, then the chat box. */
+.pb.pb-call .pb-call-ui { order: 1; }
+.pb.pb-call .pb-messages { order: 2; flex: 0 1 auto; min-height: 0; max-height: 132px; padding: 8px 12px; border-top: 1px solid var(--border); }
+.pb.pb-call .pb-error { order: 3; }
+.pb.pb-call .pb-input { order: 4; }
 .pb-foot a { color: inherit; text-decoration: underline; }
 
 .pb.pb-call .pb-stage {
@@ -275,18 +279,25 @@ body.pb-muted .pb-i-unmuted { display: none; }
   border-bottom: 0;
   gap: 6px;
 }
-.pb.pb-call .pb-avatar-ring { width: 270px; height: 272px; }
-.pb.pb-call .pb-avatar-ring::before { width: 270px; height: 270px; margin-left: -135px; }
-.pb.pb-call .pb-avatar { width: 236px; height: 236px; }
-.pb.pb-call .pb-avatar-shadow { width: 170px; margin-left: -85px; }
+.pb.pb-call .pb-stage { min-height: 0; padding-top: 6px; }
+.pb.pb-call .pb-avatar-ring { width: 200px; height: 200px; }
+.pb.pb-call .pb-avatar-ring::before { width: 200px; height: 200px; margin-left: -100px; }
+.pb.pb-call .pb-avatar { width: 172px; height: 172px; }
+.pb.pb-call .pb-avatar-shadow { width: 130px; margin-left: -65px; }
+@media (min-height: 720px) {
+  .pb.pb-call .pb-avatar-ring { width: 250px; height: 250px; }
+  .pb.pb-call .pb-avatar-ring::before { width: 250px; height: 250px; margin-left: -125px; }
+  .pb.pb-call .pb-avatar { width: 220px; height: 220px; }
+  .pb.pb-call .pb-messages { max-height: 180px; }
+}
 .pb.pb-call .pb-caption { font-size: 15px; font-weight: 500; color: var(--text); }
 
 .pb-call-ui {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 14px;
-  padding: 14px 16px 22px;
+  gap: 10px;
+  padding: 10px 16px 12px;
   background: var(--panel);
   border-top: 1px solid var(--border);
 }
@@ -365,6 +376,11 @@ body.pb-muted .pb-i-unmuted { display: none; }
   color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; border-radius: 8px;
 }
 .pb-lead-skip:hover { background: #f1f5f9; color: var(--text); }
+.pb-lead-skip-btn {
+  display: block; width: 100%; margin-top: 8px; padding: 9px; border-radius: 10px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--panel); color: var(--text); font: inherit; font-weight: 500;
+}
+.pb-lead-skip-btn:hover { background: #f1f5f9; }
 .pb-lead-done { text-align: center; padding: 20px 0 8px; }
 .pb-lead-done[hidden] { display: none; }
 .pb-lead-done svg {
