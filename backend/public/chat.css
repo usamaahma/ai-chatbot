@@ -354,11 +354,17 @@ body.pb-muted .pb-i-unmuted { display: none; }
   border-radius: 8px; padding: 7px 9px; margin-bottom: 10px;
 }
 .pb-lead-err[hidden] { display: none; }
-#pb-lead-submit {
+#pb-lead-submit, .pb-lead-btn {
   width: 100%; border: 0; border-radius: 10px; cursor: pointer;
   background: var(--accent); color: #fff; font: inherit; font-weight: 500; padding: 10px;
 }
 #pb-lead-submit:disabled { opacity: 0.5; cursor: not-allowed; }
+.pb-lead-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.pb-lead-skip {
+  display: block; width: 100%; margin-top: 6px; padding: 8px; border: 0; background: transparent;
+  color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; border-radius: 8px;
+}
+.pb-lead-skip:hover { background: #f1f5f9; color: var(--text); }
 .pb-lead-done { text-align: center; padding: 20px 0 8px; }
 .pb-lead-done[hidden] { display: none; }
 .pb-lead-done svg {

@@ -91,6 +91,10 @@
   var elLeadErr = $('pb-lead-err');
   var elLeadDone = $('pb-lead-done');
   var elLeadSubmit = $('pb-lead-submit');
+  var elContact = $('pb-contact');
+  var elContactForm = $('pb-contact-form');
+  var elContactErr = $('pb-contact-err');
+  var elContactSubmit = $('pb-contact-submit');
   var elLeadX = $('pb-lead-x');
 
   // Company name, chatbot name and color for this website's chatbot.
@@ -376,6 +380,8 @@
     recognition.onstart = function () {
       console.log('[voice] listening, lang', recognition.lang);
       recActive = true;
+      // The contact form opened while the mic was starting: stop it again.
+      if (callMode && contactOpen()) { callState = 'form'; try { recognition.abort(); } catch (e) {} return; }
       finalTranscript = '';
       finalConfidence = 0;
       if (callMode) {
@@ -477,7 +483,7 @@
           // Leave it in the box so the visitor can fix it and press send.
           showError("I didn't catch that clearly. Please check the text, then press send.");
           elText.focus();
-        } else if (t) submit(t);
+        } else if (t) { lastInputVoice = true; submit(t); }
       }
     };
 
@@ -500,6 +506,7 @@
   function callListen() {
     if (!callMode) return;
     if (recActive) return;
+    if (contactOpen()) return; // the visitor is typing their details
     callState = 'listening';
     try {
       recognition.start();
@@ -508,14 +515,14 @@
     }
   }
 
-  async function handleCallTurn(text) {
+  async function handleCallTurn(text, contactForm) {
     callState = 'processing';
     setAvatarState(null);
     setCallStatus('Thinking…');
-    if (elCallLive) elCallLive.textContent = text;
+    if (elCallLive) elCallLive.textContent = contactForm ? '' : text;
     addMessage('user', text);
 
-    var reply = await sendToServer(text);
+    var reply = await sendToServer(text, contactForm);
     if (!callMode) return;
 
     if (reply == null) {
@@ -527,8 +534,14 @@
     if (elCallLive) elCallLive.textContent = '';
     callState = 'speaking';
     setCallStatus('Speaking…');
+    // Asked for contact details: show the form while it speaks, and don't
+    // switch the mic back on until the form is sent or closed.
+    if (askContact) setTimeout(openContactForm, 600);
     speak(forSpeech(reply), function () {
-      if (callMode) { setCallStatus('Listening…'); callListen(); }
+      if (!callMode) return;
+      if (contactOpen()) { callState = 'form'; setCallStatus('Type your details in the form'); return; }
+      setCallStatus('Listening…');
+      callListen();
     });
   }
 
@@ -653,6 +666,65 @@
   });
   function showLeadError(msg) { elLeadErr.textContent = msg; elLeadErr.hidden = false; }
 
+  // ---------- contact details form (voice chats) ----------
+  // Speech recognition often gets names, emails and phone numbers wrong, so
+  // when the assistant asks for them in a voice chat the visitor types them.
+  var lastInputVoice = false; // the last message was spoken with the mic button
+  var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  function contactOpen() { return !elContact.hidden; }
+  function openContactForm() {
+    if (contactOpen() || !elLead.hidden) return;
+    // Don't let the mic pick up typing or the room while the form is open.
+    if (callMode) { callState = 'form'; setCallStatus('Type your details in the form'); }
+    if (recActive) { try { recognition.abort(); } catch (e) {} }
+    elContactErr.hidden = true;
+    elContactSubmit.disabled = false;
+    elContact.hidden = false;
+    var first = elContactForm.elements.name.value ? elContactForm.elements.email : elContactForm.elements.name;
+    setTimeout(function () { try { first.focus(); } catch (e) {} }, 50);
+  }
+  function closeContactForm(resumeCall) {
+    if (!contactOpen()) return;
+    elContact.hidden = true;
+    if (resumeCall && callMode && callState !== 'speaking') {
+      setCallStatus('Listening…');
+      callListen();
+    }
+  }
+  $('pb-contact-x').addEventListener('click', function () { closeContactForm(true); });
+  $('pb-contact-skip').addEventListener('click', function () { closeContactForm(true); });
+  elContact.addEventListener('click', function (e) { if (e.target === elContact) closeContactForm(true); });
+
+  elContactForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var f = elContactForm.elements;
+    var name = (f.name.value || '').trim();
+    var email = (f.email.value || '').trim();
+    var phone = (f.phone.value || '').trim();
+    elContactErr.hidden = true;
+    if (!email && !phone) return showContactError('Please add your email (or at least a phone number).');
+    if (email && !EMAIL_RE.test(email)) return showContactError('That email address does not look right.');
+
+    // Sent as the visitor's own message, so the chat reads naturally and the
+    // assistant carries on from here.
+    var parts = [];
+    if (name) parts.push('My name is ' + name);
+    if (email) parts.push('my email is ' + email);
+    if (phone) parts.push('my phone number is ' + phone);
+    var text = parts.join(', ') + '.';
+    text = text.charAt(0).toUpperCase() + text.slice(1);
+    var details = { name: name, email: email, phone: phone };
+
+    elContact.hidden = true;
+    if (callMode) {
+      stopSpeaking();
+      handleCallTurn(text, details);
+    } else {
+      submit(text, details);
+    }
+  });
+  function showContactError(msg) { elContactErr.textContent = msg; elContactErr.hidden = false; }
+
   // ---------- text input ----------
   function autosize() {
     elText.style.height = '40px';
@@ -673,7 +745,10 @@
 
   // ---------- server call ----------
   // Returns the reply string, or null on failure.
-  async function sendToServer(text) {
+  // Set by every reply: the assistant just asked for name / email / phone.
+  var askContact = false;
+  async function sendToServer(text, contactForm) {
+    askContact = false;
     try {
       var res = await fetch('/api/chat', {
         method: 'POST',
@@ -686,6 +761,7 @@
           siteOrigin: PARENT_ORIGIN || undefined,
           language: navigator.language,
           pageUrl: PAGE_URL || undefined,
+          contactForm: contactForm || undefined,
         }),
       });
       var data = await res.json();
@@ -700,6 +776,7 @@
         conversationId = data.conversationId;
       }
       if (data.showLeadForm) setTimeout(openLeadForm, 400);
+      askContact = !!data.askContact;
       return data.reply || '';
     } catch (err) {
       showError('Cannot reach the assistant. Check your connection and try again.');
@@ -708,9 +785,11 @@
   }
 
   // Text / push-to-talk submit
-  async function submit(text) {
+  async function submit(text, contactForm) {
     if (sending) return;
     sending = true;
+    var byVoice = !contactForm && lastInputVoice;
+    lastInputVoice = false;
     stopSpeaking();
     addMessage('user', text);
     elText.value = '';
@@ -718,11 +797,12 @@
     elSend.disabled = true;
     showTyping();
 
-    var reply = await sendToServer(text);
+    var reply = await sendToServer(text, contactForm);
     hideTyping();
     if (reply != null) {
       tellParent({ type: 'sireprinting:bot', text: reply });
       speak(forSpeech(reply));
+      if (askContact && byVoice) setTimeout(openContactForm, 600);
       await addBotMessages(reply);
     }
     sending = false;

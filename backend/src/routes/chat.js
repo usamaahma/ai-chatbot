@@ -18,6 +18,21 @@ const MAX_MESSAGE_CHARS = 2000;
 const MAX_HISTORY_MESSAGES = 120; // ~60 back-and-forths; hard stop so one visitor can't run up the bill
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const VISITOR_KEY_RE = /^[A-Za-z0-9-]{8,64}$/;
+// The reply asks the visitor for their name / email / phone (a question that
+// mentions "your email", "phone number" etc.). Voice visitors then get a small
+// form to type them in, since speech recognition often mangles them.
+const ASKS_CONTACT_RE = /\b(your|ur)\s+(full\s+)?(name|e-?mail|email address|phone|phone number|number|contact( details| number)?)\b|\b(email address|phone number|contact details)\b/i;
+
+// Details typed into the chat's contact form: { name, email, phone }.
+function cleanContactForm(f) {
+  if (!f || typeof f !== 'object') return null;
+  const name = str(f.name, 120);
+  const email = str(f.email, 200);
+  const phone = str(f.phone, 40);
+  if (email && !EMAIL_RE.test(email)) return null;
+  if (!email && !phone) return null;
+  return { name, email, phone };
+}
 // A visitor coming back within this many hours continues the same chat.
 const RESUME_HOURS = Number(process.env.RESUME_HOURS) || 12;
 
@@ -102,6 +117,7 @@ router.post('/chat', chatLimiter, async (req, res) => {
     const siteId = str(req.body?.siteId, 80);
     const siteOrigin = str(req.body?.siteOrigin, 500);
     const language = str(req.body?.language, 40);
+    const formContact = cleanContactForm(req.body?.contactForm);
 
     if (typeof message !== 'string' || !message.trim()) {
       return res.status(400).json({ error: 'A non-empty "message" string is required.' });
@@ -160,7 +176,7 @@ router.post('/chat', chatLimiter, async (req, res) => {
     convo.messages.push({ role: 'user', content: message.trim() });
 
     const history = convo.messages.map((m) => ({ role: m.role, content: m.content }));
-    const { reply, order, contact, escalations, showLeadForm } = await runAssistantTurn(history, {
+    let { reply, order, contact, escalations, showLeadForm } = await runAssistantTurn(history, {
       company,
       pageUrl: convo.pageUrl,
       visitor: convo.visitor,
@@ -170,6 +186,10 @@ router.post('/chat', chatLimiter, async (req, res) => {
 
     convo.messages.push({ role: 'assistant', content: reply });
     convo.lastActivityAt = new Date();
+
+    // Details from the contact form are saved as given, even if the model
+    // didn't call save_contact_details for them.
+    if (formContact) contact = { ...Object.fromEntries(Object.entries(formContact).filter(([, v]) => v)), ...(contact || {}) };
 
     // Contact details the visitor typed in the chat: keep them on the
     // conversation (so the assistant doesn't ask again) and as one lead per chat.
@@ -262,6 +282,8 @@ router.post('/chat', chatLimiter, async (req, res) => {
       reply,
       order: savedOrder ? { id: String(savedOrder._id) } : null,
       showLeadForm: !!showLeadForm,
+      // Still no email, and this reply asks for contact details.
+      askContact: !convo.visitor?.email && /\?/.test(reply) && ASKS_CONTACT_RE.test(reply),
     });
   } catch (err) {
     console.error('POST /api/chat failed:', err);

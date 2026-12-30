@@ -108,6 +108,33 @@
         </div>
       </div>
 
+      <!-- Contact details form: pops up in voice chats when the assistant asks
+           for name / email / phone, since those are hard to get right by voice -->
+      <div id="pb-contact" class="pb-lead" hidden>
+        <div class="pb-lead-card">
+          <button type="button" id="pb-contact-x" class="pb-lead-x" aria-label="Close form">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+          <h3>Your details</h3>
+          <p>Please type them here, it's quicker and more accurate than saying them.</p>
+          <form id="pb-contact-form" novalidate>
+            <label>Name
+              <input name="name" type="text" autocomplete="name" maxlength="120" />
+            </label>
+            <label>Email<span>*</span>
+              <input name="email" type="email" autocomplete="email" inputmode="email" maxlength="200" placeholder="you@company.com" />
+            </label>
+            <label>Phone
+              <input name="phone" type="tel" autocomplete="tel" inputmode="tel" maxlength="40" placeholder="+1 (555) 000-0000" />
+            </label>
+            <p class="pb-lead-hint">Your email is needed to send you the price quote.</p>
+            <div id="pb-contact-err" class="pb-lead-err" hidden></div>
+            <button type="submit" id="pb-contact-submit" class="pb-lead-btn">Send details</button>
+            <button type="button" id="pb-contact-skip" class="pb-lead-skip">I'd rather say it</button>
+          </form>
+        </div>
+      </div>
+
     </div>
 
     <script src="/talking-head.js"></script>
