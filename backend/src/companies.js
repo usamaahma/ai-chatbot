@@ -69,6 +69,9 @@ function publicConfig(c) {
     accentColor: c.accentColor || '#4f46e5',
     website: c.website || null,
     avatar: avatarFor(c), // null = the classic default face
+    // Gemini voice (same male voice everywhere, better listening); the chat
+    // falls back to the browser's own speech when this is off or fails.
+    voice: process.env.VOICE_ENGINE !== 'browser' && !!process.env.GEMINI_API_KEY ? 'gemini' : 'browser',
   };
 }
 

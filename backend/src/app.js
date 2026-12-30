@@ -10,6 +10,7 @@ const authRoutes = require('./routes/auth');
 const leadRoutes = require('./routes/lead');
 const adminRoutes = require('./routes/admin');
 const privacyRoutes = require('./routes/privacy');
+const voiceRoutes = require('./routes/voice');
 
 // The Express app, without app.listen(): server.js runs it locally,
 // api/index.js hands it to Vercel as a serverless function.
@@ -69,6 +70,7 @@ app.use('/api', authRoutes);
 app.use('/api', siteRoutes);
 app.use('/api', chatRoutes);
 app.use('/api', leadRoutes);
+app.use('/api', voiceRoutes);
 app.use('/api/admin', adminRoutes);
 
 // --- Embeddable widget loader. Static, but served with permissive headers so

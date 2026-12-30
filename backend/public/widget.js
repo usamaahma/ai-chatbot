@@ -104,7 +104,7 @@
 
   var iframe = document.createElement('iframe');
   iframe.title = cfg.title || 'Chat';
-  iframe.allow = 'microphone';
+  iframe.allow = 'microphone; autoplay';
   // Random visitor ID kept on the customer's own site (first-party storage, so
   // browsers don't wipe it like they do storage inside third-party iframes).
   // Lets a returning visitor continue their chat. Carries no personal data.
@@ -171,6 +171,11 @@
       setUnread(0);
       try {
         iframe.contentWindow.postMessage({ type: 'sireprinting:opened' }, SERVER_ORIGIN);
+      } catch (e) {}
+    } else {
+      // Stop the voice / call when the visitor closes the chat.
+      try {
+        iframe.contentWindow.postMessage({ type: 'sireprinting:closed' }, SERVER_ORIGIN);
       } catch (e) {}
     }
   }

@@ -66,6 +66,7 @@
     var anchorIdx = 0;  // char index at anchorTime
     var anchorTime = 0;
     var speaking = false;
+    var levelFn = null; // follow(): mouth driven by the audio's loudness
 
     var open = 0;       // smoothed openness 0..1
     var target = 0;
@@ -156,7 +157,10 @@
 
     function tick(now) {
       raf = 0;
-      if (speaking) {
+      if (speaking && levelFn) {
+        var lv = levelFn() || 0;
+        target = lv < 0.06 ? 0 : Math.min(1, lv);
+      } else if (speaking) {
         var i = charAt(now);
         target = i < 0 ? 0 : visemeFor(text[i]);
         // small jitter so repeated letters don't look mechanical
@@ -176,6 +180,7 @@
 
     return {
       start: function (utterText, rate) {
+        levelFn = null;
         text = String(utterText || '');
         marks = [];
         var sum = 0;
@@ -195,6 +200,13 @@
       },
       stop: function () {
         speaking = false;
+        levelFn = null;
+        loop();
+      },
+      // Move the mouth with real audio: fn() returns loudness 0..1 each frame.
+      follow: function (fn) {
+        levelFn = fn;
+        speaking = true;
         loop();
       },
       redraw: draw,

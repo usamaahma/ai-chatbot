@@ -122,6 +122,7 @@
       if (!params.get('agent')) AGENT_NAME = c.chatbotName || AGENT_NAME;
       if (!params.get('accent') && c.accentColor) ACCENT = c.accentColor;
       if (c.avatar && c.avatar.url && c.avatar.face) AVATAR = c.avatar;
+      setServerVoice(c.voice === 'gemini');
       return true;
     } catch (e) {
       return null;
@@ -281,6 +282,7 @@
 
   function stopSpeaking() {
     speakToken++;
+    stopServerAudio();
     if (synth) synth.cancel();
     if (head) head.stop();
     setAvatarState(null);
@@ -290,8 +292,16 @@
   // speak text; call done() when finished (or immediately if we can't speak)
   function speak(text, done) {
     done = done || function () {};
-    if (!synth || muted || !text) { done(); return; }
+    if (muted || !text || (!synth && !SERVER_VOICE)) { done(); return; }
     var token = ++speakToken;
+    if (SERVER_VOICE) {
+      speakServer(text, token, done, function fallback() {
+        if (token !== speakToken || muted) return;
+        if (!synth) { done(); return; }
+        voicesReady.then(function () { if (token === speakToken && !muted) speakNow(text, done); });
+      });
+      return;
+    }
     voicesReady.then(function () {
       if (token !== speakToken || muted) return; // cancelled while waiting for voices
       speakNow(text, done);
@@ -349,6 +359,359 @@
     next();
   }
 
+  // ---------- Gemini voice ----------
+  // Replies are spoken by Gemini (the same male American voice on every phone
+  // and computer; browser voices differ per device) and the visitor's speech is
+  // recorded here and transcribed by Gemini, which hears far better than the
+  // browser's own recognition. Falls back to browser speech if Gemini fails.
+  var SERVER_VOICE = false; // turned on by the site config (setServerVoice)
+  var AC = window.AudioContext || window.webkitAudioContext;
+  var CAN_RECORD = !!(AC && navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.fetch);
+  // Standalone /chat page counts as open; inside the widget, widget.js says when.
+  var chatOpen = window.parent === window;
+  var audioCtx = null;
+
+  function setServerVoice(on) {
+    SERVER_VOICE = !!(on && AC);
+    if (SERVER_VOICE && serverRecognition) useRecognizer(serverRecognition);
+    else if (nativeRecognition) useRecognizer(nativeRecognition);
+    if (!recognitionFor()) { elMic.hidden = true; elCall.hidden = true; }
+  }
+  function recognitionFor() { return SERVER_VOICE && serverRecognition ? serverRecognition : nativeRecognition; }
+  // Switch recognizers, keeping the event handlers set up below.
+  function useRecognizer(r) {
+    if (!r || r === recognition || !recognition) { if (r && !recognition) recognition = r; return; }
+    try { if (recActive) recognition.abort(); } catch (e) {}
+    ['onstart', 'onresult', 'onerror', 'onend'].forEach(function (k) { r[k] = recognition[k]; });
+    r.lang = recognition.lang;
+    recognition = r;
+  }
+
+  function getAudioCtx() {
+    if (!audioCtx) { try { audioCtx = new AC(); } catch (e) { return null; } }
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(function () {});
+    return audioCtx;
+  }
+  // Browsers only allow audio after a tap/click inside the chat: unlock on the first one.
+  ['pointerdown', 'touchstart', 'keydown'].forEach(function (ev) {
+    document.addEventListener(ev, function () { if (SERVER_VOICE) getAudioCtx(); }, { capture: true, passive: true });
+  });
+
+  // ---- speaking ----
+  var ttsCtrl = null;
+  var ttsSources = [];
+  var ttsAnalyser = null;
+  var ttsLevelBuf = null;
+  var TTS_RATE = 24000;
+
+  function stopServerAudio() {
+    if (ttsCtrl) { try { ttsCtrl.abort(); } catch (e) {} ttsCtrl = null; }
+    ttsSources.forEach(function (src) { src.onended = null; try { src.stop(); } catch (e) {} });
+    ttsSources = [];
+  }
+  function ttsLevel() {
+    if (!ttsAnalyser) return 0;
+    ttsAnalyser.getFloatTimeDomainData(ttsLevelBuf);
+    var sum = 0;
+    for (var i = 0; i < ttsLevelBuf.length; i++) sum += ttsLevelBuf[i] * ttsLevelBuf[i];
+    return Math.min(1, Math.sqrt(sum / ttsLevelBuf.length) * 5);
+  }
+
+  // Streams the reply's audio and plays it as it arrives (~0.5 s to first sound).
+  function speakServer(text, token, done, fallback) {
+    var ctx = getAudioCtx();
+    if (!ctx) { fallback(); return; }
+    var ready = ctx.state === 'running' ? Promise.resolve()
+      : Promise.race([ctx.resume().catch(function () {}), new Promise(function (r) { setTimeout(r, 300); })]);
+    ready.then(function () {
+      if (token !== speakToken) return;
+      if (ctx.state !== 'running') { fallback(); return; } // audio not allowed yet
+      stopServerAudio();
+      if (!ttsAnalyser) {
+        ttsAnalyser = ctx.createAnalyser();
+        ttsAnalyser.fftSize = 512;
+        ttsAnalyser.connect(ctx.destination);
+        ttsLevelBuf = new Float32Array(ttsAnalyser.fftSize);
+      }
+      var ctrl = new AbortController();
+      ttsCtrl = ctrl;
+      var nextTime = 0, started = false, streamEnded = false, playing = 0, leftover = null, finished = false;
+
+      function finish() {
+        if (finished || token !== speakToken) return;
+        finished = true;
+        if (head) head.stop();
+        setAvatarState(null);
+        if (elCaption.textContent === 'Speaking') setCaption('');
+        done();
+      }
+      function play(bytes) {
+        if (leftover) { var m = new Uint8Array(leftover.length + bytes.length); m.set(leftover); m.set(bytes, leftover.length); bytes = m; leftover = null; }
+        var n = bytes.length >> 1;
+        if (bytes.length & 1) leftover = bytes.slice(bytes.length - 1);
+        if (!n) return;
+        var buf = ctx.createBuffer(1, n, TTS_RATE);
+        var ch = buf.getChannelData(0);
+        var dv = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
+        for (var i = 0; i < n; i++) ch[i] = dv.getInt16(i * 2, true) / 32768;
+        var src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ttsAnalyser);
+        var now = ctx.currentTime;
+        if (!started) {
+          started = true;
+          nextTime = now + 0.12; // small cushion so the stream stays ahead
+          setAvatarState('talking');
+          setCaption('Speaking');
+          if (head) head.follow(ttsLevel);
+        }
+        if (nextTime < now + 0.02) nextTime = now + 0.06; // network hiccup: resume smoothly
+        src.start(nextTime);
+        nextTime += buf.duration;
+        playing++;
+        ttsSources.push(src);
+        src.onended = function () {
+          playing--;
+          var k = ttsSources.indexOf(src);
+          if (k >= 0) ttsSources.splice(k, 1);
+          if (streamEnded && !playing) finish();
+        };
+      }
+
+      fetch('/api/voice/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: String(text).slice(0, 1200), siteId: SITE_ID }),
+        signal: ctrl.signal,
+      })
+        .then(function (res) {
+          if (!res.ok || !res.body || !res.body.getReader) throw new Error('voice ' + res.status);
+          var reader = res.body.getReader();
+          function pump() {
+            return reader.read().then(function (r) {
+              if (token !== speakToken) { try { ctrl.abort(); } catch (e) {} return; }
+              if (r.done) { streamEnded = true; if (!playing) finish(); return; }
+              play(r.value);
+              return pump();
+            });
+          }
+          return pump();
+        })
+        .catch(function (err) {
+          if (token !== speakToken || ctrl.signal.aborted) return;
+          console.warn('[voice] Gemini voice failed, using browser voice:', err && err.message);
+          if (!started) fallback();
+          else { streamEnded = true; if (!playing) finish(); }
+        });
+    });
+  }
+
+  // ---- listening ----
+  // Records the mic, notices when the visitor starts and stops talking, then
+  // has Gemini transcribe it. Looks like the browser's SpeechRecognition (same
+  // start/stop/abort and onstart/onresult/onerror/onend), so the call and
+  // push-to-talk code below works with either.
+  var mic = null; // { stream, source, node }
+  var micHandler = null;
+  function openMic() {
+    if (mic && mic.stream.active) return Promise.resolve();
+    return navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    }).then(function (stream) {
+      var ctx = getAudioCtx();
+      var source = ctx.createMediaStreamSource(stream);
+      var node = ctx.createScriptProcessor(2048, 1, 1);
+      node.onaudioprocess = function (e) { if (micHandler) micHandler(e.inputBuffer.getChannelData(0)); };
+      var silent = ctx.createGain();
+      silent.gain.value = 0; // the processor must be connected to run; keep it inaudible
+      source.connect(node);
+      node.connect(silent);
+      silent.connect(ctx.destination);
+      mic = { stream: stream, source: source, node: node, silent: silent };
+    });
+  }
+  // The mic is only on while listening (also keeps phones playing the voice
+  // through the loudspeaker instead of the earpiece).
+  function closeMic() {
+    micHandler = null;
+    if (!mic) return;
+    mic.stream.getTracks().forEach(function (t) { t.stop(); });
+    try { mic.source.disconnect(); mic.node.disconnect(); mic.silent.disconnect(); } catch (e) {}
+    mic = null;
+  }
+
+  var TURN_END_SILENCE_MS = 1100; // pause that ends the visitor's turn
+  var MAX_TURN_MS = 25000;
+  var NO_SPEECH_MS = 8000;
+
+  function GeminiRecognizer() {
+    this.lang = 'en-US';
+    this.continuous = true;
+    this.interimResults = true;
+    this.maxAlternatives = 1;
+    this.onstart = this.onresult = this.onerror = this.onend = null;
+    this.onspeechstart = this.onspeechend = null;
+    this.state = 'idle'; // idle | starting | listening | transcribing
+    this.token = 0;
+  }
+  GeminiRecognizer.prototype.start = function () {
+    if (this.state !== 'idle') throw new Error('already started');
+    var self = this;
+    var token = ++this.token;
+    this.state = 'starting';
+    openMic().then(function () {
+      if (token !== self.token || self.state !== 'starting') return;
+      self._listen(token);
+    }, function (err) {
+      if (token !== self.token) return;
+      self.state = 'idle';
+      var name = err && err.name;
+      self._emit('onerror', { error: name === 'NotAllowedError' || name === 'SecurityError' ? 'not-allowed' : 'audio-capture', message: err && err.message });
+      self._emit('onend');
+    });
+  };
+  GeminiRecognizer.prototype._listen = function (token) {
+    var self = this;
+    var rate = getAudioCtx().sampleRate;
+    var frames = [];
+    var preroll = [];
+    var floor = -1;
+    var loud = 0;
+    var speaking = false;
+    var spokenMs = 0;
+    var quietMs = 0;
+    var waitedMs = 0;
+    this.state = 'listening';
+    this._emit('onstart');
+    micHandler = function (data) {
+      if (token !== self.token) return;
+      var chunk = new Float32Array(data);
+      var ms = chunk.length / rate * 1000;
+      var sum = 0;
+      for (var i = 0; i < chunk.length; i++) sum += chunk[i] * chunk[i];
+      var rms = Math.sqrt(sum / chunk.length);
+      if (floor < 0) floor = rms;
+      var threshold = Math.max(0.012, floor * 3);
+      if (!speaking) {
+        floor = floor * 0.95 + rms * 0.05; // follow the room's background level
+        preroll.push(chunk);
+        if (preroll.length > 10) preroll.shift(); // keep ~0.4 s from before they started
+        loud = rms > threshold ? loud + 1 : 0;
+        waitedMs += ms;
+        if (loud >= 3) {
+          speaking = true;
+          frames = preroll.slice();
+          if (self.onspeechstart) self.onspeechstart();
+        } else if (waitedMs > NO_SPEECH_MS) {
+          self._stopListening();
+          self.state = 'idle';
+          self._emit('onerror', { error: 'no-speech' });
+          self._emit('onend');
+        }
+        return;
+      }
+      frames.push(chunk);
+      spokenMs += ms;
+      quietMs = rms > threshold * 0.6 ? 0 : quietMs + ms;
+      if (quietMs > TURN_END_SILENCE_MS || spokenMs > MAX_TURN_MS) self._transcribe(token, frames, rate);
+    };
+    this._frames = function () { return speaking ? frames : null; };
+    this._rate = rate;
+  };
+  GeminiRecognizer.prototype._stopListening = function () {
+    micHandler = null;
+    closeMic();
+  };
+  GeminiRecognizer.prototype._transcribe = function (token, frames, rate) {
+    var self = this;
+    this._stopListening();
+    this.state = 'transcribing';
+    if (this.onspeechend) this.onspeechend();
+    var url = '/api/voice/transcribe?siteId=' + encodeURIComponent(SITE_ID) + (conversationId ? '&conversationId=' + encodeURIComponent(conversationId) : '');
+    fetch(url, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: encodeWav(frames, rate, 16000) })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) { return { ok: res.ok, status: res.status, data: data }; });
+      })
+      .then(function (r) {
+        if (token !== self.token) return;
+        self.state = 'idle';
+        if (!r.ok) {
+          console.warn('[voice] transcription failed', r.status, r.data && r.data.error);
+          // Out of Gemini quota etc.: use the browser's recognition from now on.
+          if (nativeRecognition) useRecognizer(nativeRecognition);
+          self._emit('onerror', { error: 'network' });
+          self._emit('onend');
+          return;
+        }
+        var text = String((r.data && r.data.text) || '').trim();
+        console.log('[voice] heard:', text || '(nothing)');
+        if (text) {
+          var alt = [{ transcript: text, confidence: 0 }];
+          alt.isFinal = true;
+          self._emit('onresult', { results: [alt] });
+        }
+        self._emit('onend');
+      })
+      .catch(function () {
+        if (token !== self.token) return;
+        self.state = 'idle';
+        self._emit('onerror', { error: 'network' });
+        self._emit('onend');
+      });
+  };
+  // stop(): the visitor is done (push-to-talk tapped again) - send what we have.
+  GeminiRecognizer.prototype.stop = function () {
+    if (this.state === 'listening') {
+      var frames = this._frames && this._frames();
+      if (frames && frames.length) { this._transcribe(this.token, frames, this._rate); return; }
+      this._stopListening();
+      this.state = 'idle';
+      this._emit('onend');
+    } else if (this.state === 'starting') {
+      this.token++;
+      this.state = 'idle';
+      this._emit('onend');
+    }
+  };
+  // abort(): throw it away (call ended, form opened, chat closed).
+  GeminiRecognizer.prototype.abort = function () {
+    var was = this.state;
+    this.token++;
+    this._stopListening();
+    this.state = 'idle';
+    if (was !== 'idle') this._emit('onend');
+  };
+  GeminiRecognizer.prototype._emit = function (name, ev) {
+    var fn = this[name];
+    if (fn) { try { fn.call(this, ev || {}); } catch (e) { console.error(e); } }
+  };
+
+  // Float32 frames at the mic's rate -> 16 kHz 16-bit mono WAV (~32 KB per second).
+  function encodeWav(frames, inRate, outRate) {
+    var total = 0;
+    frames.forEach(function (f) { total += f.length; });
+    var all = new Float32Array(total);
+    var off = 0;
+    frames.forEach(function (f) { all.set(f, off); off += f.length; });
+    var ratio = inRate / outRate;
+    var n = Math.floor(total / ratio);
+    var view = new DataView(new ArrayBuffer(44 + n * 2));
+    function str(o, s) { for (var i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); }
+    str(0, 'RIFF'); view.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, outRate, true); view.setUint32(28, outRate * 2, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true); str(36, 'data'); view.setUint32(40, n * 2, true);
+    for (var i = 0; i < n; i++) {
+      // average the input samples that fall into this output sample
+      var a = Math.floor(i * ratio), b = Math.min(total, Math.floor((i + 1) * ratio));
+      var sum = 0;
+      for (var j = a; j < b; j++) sum += all[j];
+      var v = Math.max(-1, Math.min(1, b > a ? sum / (b - a) : 0));
+      view.setInt16(44 + i * 2, v < 0 ? v * 0x8000 : v * 0x7fff, true);
+    }
+    return new Blob([view.buffer], { type: 'audio/wav' });
+  }
+
   // ---------- speech recognition ----------
   var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   var recognition = null;
@@ -370,8 +733,17 @@
   var nav = navigator.language || '';
   var VOICE_LANG = params.get('voiceLang') || (/^en\b/i.test(nav) ? nav : 'en-US');
 
-  if (SR) {
-    recognition = new SR();
+  var nativeRecognition = SR ? new SR() : null;
+  var serverRecognition = CAN_RECORD ? new GeminiRecognizer() : null;
+  recognition = nativeRecognition || serverRecognition;
+  if (serverRecognition) {
+    serverRecognition.onspeechstart = function () { if (callMode) setCallStatus('Listening…'); };
+    serverRecognition.onspeechend = function () {
+      if (callMode) { setCallStatus('One moment…'); setAvatarState(null); }
+      else setCaption('One moment');
+    };
+  }
+  if (recognition) {
     recognition.lang = VOICE_LANG;
     recognition.maxAlternatives = 1;
     recognition.interimResults = true;
@@ -477,7 +849,7 @@
         pttRecording = false;
         elMic.classList.remove('pb-recording');
         setAvatarState(null);
-        if (elCaption.textContent === 'Listening') setCaption('');
+        if (elCaption.textContent === 'Listening' || elCaption.textContent === 'One moment') setCaption('');
         var t = elText.value.trim();
         if (t && isUnclear()) {
           // Leave it in the box so the visitor can fix it and press send.
@@ -546,7 +918,7 @@
   }
 
   function enterCall() {
-    if (!SR) { showError('Voice calls need Chrome or Edge.'); return; }
+    if (!recognition) { showError('Voice calls need Chrome or Edge.'); return; }
     if (callMode) return;
     callMode = true;
     callRetry = 0;
@@ -811,7 +1183,7 @@
 
   // ---------- boot ----------
   function maybeSpeakGreeting() {
-    if (!chatStarted) return;
+    if (!chatStarted || !chatOpen) return;
     if (synth) { try { synth.resume(); } catch (x) {} }
     if (!sessionStorage.getItem('sireprinting:greeted')) {
       sessionStorage.setItem('sireprinting:greeted', '1');
@@ -870,7 +1242,8 @@
 
   window.addEventListener('message', function (e) {
     if (PARENT_ORIGIN && e.origin !== PARENT_ORIGIN) return;
-    if (e.data && e.data.type === 'sireprinting:opened') maybeSpeakGreeting();
+    if (e.data && e.data.type === 'sireprinting:opened') { chatOpen = true; maybeSpeakGreeting(); }
+    if (e.data && e.data.type === 'sireprinting:closed') { chatOpen = false; exitCall(); stopSpeaking(); }
   });
 
   // Load this website's branding, then greet. No form up front: the agent asks

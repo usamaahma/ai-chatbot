@@ -59,10 +59,10 @@ router.get('/privacy', async (req, res) => {
 <p>We do not sell your information or use it for advertising.</p>
 
 <h2>AI processing</h2>
-<p>To write its replies, the assistant sends the text of the conversation to Google's Gemini AI service. Before anything is sent, <b>email addresses and phone numbers are replaced with placeholders</b>, so Google does not receive them. Your name and the rest of your messages are sent. Google processes this text under its own terms and privacy policy.</p>
+<p>To write its replies, the assistant sends the text of the conversation to Google's Gemini AI service. Before anything is sent, <b>email addresses and phone numbers in the chat text are replaced with placeholders</b>, so Google does not receive them with the conversation. Your name and the rest of your messages are sent. Google processes this text under its own terms and privacy policy.</p>
 
 <h2>Voice</h2>
-<p>If you use the microphone, speech recognition is handled by your web browser (for example, Google Chrome sends the audio to Google to turn it into text). We only receive the resulting text, never a recording.</p>
+<p>If you use the microphone, the recording of what you say is sent through our server to Google's Gemini AI service to turn it into text. Anything you say out loud, including an email address or phone number, is part of that recording. The assistant's spoken replies are also created by Gemini. We do not store the recordings, only the resulting text of the chat. If you prefer, you can type instead; the chat offers a form for your contact details.</p>
 
 <h2>Where it is stored and for how long</h2>
 <p>Chats, contact details and quote requests are stored in a secured cloud database (MongoDB Atlas). We keep them as long as needed to handle your quote and customer service, and delete them on request.</p>
