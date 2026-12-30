@@ -179,8 +179,10 @@
   function splitBubbles(text) {
     return String(text).split(/\n+/).map(function (s) { return s.trim(); }).filter(Boolean);
   }
+  var lastBotLine = ''; // the assistant's last line: helps Gemini hear names, emails, sizes
   function addBotMessages(text) {
     var parts = splitBubbles(text);
+    lastBotLine = parts[parts.length - 1] || String(text);
     if (parts.length <= 1) { addMessage('bot', text); return Promise.resolve(); }
     addMessage('bot', parts[0]);
     return parts.slice(1).reduce(function (p, part) {
@@ -280,8 +282,10 @@
   });
   var speakToken = 0; // bumped on every speak/stop so a stale queued speak() never starts
 
+  var speechLive = false; // the assistant is speaking (or about to)
   function stopSpeaking() {
     speakToken++;
+    speechLive = false;
     stopServerAudio();
     if (synth) synth.cancel();
     if (head) head.stop();
@@ -291,10 +295,16 @@
 
   // speak text; call done() when finished (or immediately if we can't speak)
   function speak(text, done) {
-    done = done || function () {};
-    if (muted || !text || (!synth && !SERVER_VOICE)) { done(); return; }
+    var after = done || function () {};
+    var serverVoice = SERVER_VOICE && Date.now() > ttsOffUntil;
+    if (muted || !text || (!synth && !serverVoice)) { after(); return; }
     var token = ++speakToken;
-    if (SERVER_VOICE) {
+    speechLive = true;
+    // Only when it finishes on its own: if it was stopped (interrupted, call
+    // ended, a newer reply) whoever stopped it decides what happens next.
+    done = function () { if (token !== speakToken) return; speechLive = false; after(); };
+    if (callMode) watchBargeIn(token);
+    if (serverVoice) {
       speakServer(text, token, done, function fallback() {
         if (token !== speakToken || muted) return;
         if (!synth) { done(); return; }
@@ -407,7 +417,11 @@
   var ttsSources = [];
   var ttsAnalyser = null;
   var ttsLevelBuf = null;
+  var ttsGain = null; // turned down while the visitor starts talking over it
   var TTS_RATE = 24000;
+  // Gemini's voice refused (out of quota): use the browser's voice for a while
+  // instead of waiting on a request that will fail for every reply.
+  var ttsOffUntil = 0;
 
   function stopServerAudio() {
     if (ttsCtrl) { try { ttsCtrl.abort(); } catch (e) {} ttsCtrl = null; }
@@ -437,7 +451,11 @@
         ttsAnalyser.fftSize = 512;
         ttsAnalyser.connect(ctx.destination);
         ttsLevelBuf = new Float32Array(ttsAnalyser.fftSize);
+        ttsGain = ctx.createGain();
+        ttsGain.connect(ttsAnalyser);
       }
+      ttsGain.gain.cancelScheduledValues(ctx.currentTime);
+      ttsGain.gain.value = 1;
       var ctrl = new AbortController();
       ttsCtrl = ctrl;
       var nextTime = 0, started = false, streamEnded = false, playing = 0, leftover = null, finished = false;
@@ -461,7 +479,7 @@
         for (var i = 0; i < n; i++) ch[i] = dv.getInt16(i * 2, true) / 32768;
         var src = ctx.createBufferSource();
         src.buffer = buf;
-        src.connect(ttsAnalyser);
+        src.connect(ttsGain);
         var now = ctx.currentTime;
         if (!started) {
           started = true;
@@ -490,7 +508,11 @@
         signal: ctrl.signal,
       })
         .then(function (res) {
-          if (!res.ok || !res.body || !res.body.getReader) throw new Error('voice ' + res.status);
+          if (!res.ok || !res.body || !res.body.getReader) {
+            if (res.status === 429 || res.status === 503) ttsOffUntil = Date.now() + 10 * 60 * 1000;
+            try { if (res.body) res.body.cancel(); } catch (e) {} // don't leave the request hanging open
+            throw new Error('voice ' + res.status);
+          }
           var reader = res.body.getReader();
           function pump() {
             return reader.read().then(function (r) {
@@ -535,8 +557,9 @@
       mic = { stream: stream, source: source, node: node, silent: silent };
     });
   }
-  // The mic is only on while listening (also keeps phones playing the voice
-  // through the loudspeaker instead of the earpiece).
+  // In a call the mic stays on (like a phone call) so the visitor can talk over
+  // the assistant and reopening it doesn't add a delay to every turn. Outside a
+  // call (push-to-talk) it is only on while recording.
   function closeMic() {
     micHandler = null;
     if (!mic) return;
@@ -545,7 +568,7 @@
     mic = null;
   }
 
-  var TURN_END_SILENCE_MS = 1100; // pause that ends the visitor's turn
+  var TURN_END_SILENCE_MS = 800; // pause that ends the visitor's turn
   var MAX_TURN_MS = 25000;
   var NO_SPEECH_MS = 8000;
 
@@ -559,14 +582,16 @@
     this.state = 'idle'; // idle | starting | listening | transcribing
     this.token = 0;
   }
-  GeminiRecognizer.prototype.start = function () {
+  // start(initial): `initial` = { frames, floor } when the visitor started
+  // talking over the assistant - they are already mid-sentence.
+  GeminiRecognizer.prototype.start = function (initial) {
     if (this.state !== 'idle') throw new Error('already started');
     var self = this;
     var token = ++this.token;
     this.state = 'starting';
     openMic().then(function () {
       if (token !== self.token || self.state !== 'starting') return;
-      self._listen(token);
+      self._listen(token, initial);
     }, function (err) {
       if (token !== self.token) return;
       self.state = 'idle';
@@ -575,7 +600,7 @@
       self._emit('onend');
     });
   };
-  GeminiRecognizer.prototype._listen = function (token) {
+  GeminiRecognizer.prototype._listen = function (token, initial) {
     var self = this;
     var rate = getAudioCtx().sampleRate;
     var frames = [];
@@ -588,6 +613,14 @@
     var waitedMs = 0;
     this.state = 'listening';
     this._emit('onstart');
+    if (token !== this.token) return; // onstart aborted it (contact form open)
+    if (initial) {
+      speaking = true;
+      frames = initial.frames.slice();
+      floor = initial.floor;
+      frames.forEach(function (f) { spokenMs += f.length / rate * 1000; });
+      if (this.onspeechstart) this.onspeechstart();
+    }
     micHandler = function (data) {
       if (token !== self.token) return;
       var chunk = new Float32Array(data);
@@ -625,14 +658,15 @@
   };
   GeminiRecognizer.prototype._stopListening = function () {
     micHandler = null;
-    closeMic();
+    if (!callMode) closeMic();
   };
   GeminiRecognizer.prototype._transcribe = function (token, frames, rate) {
     var self = this;
     this._stopListening();
     this.state = 'transcribing';
     if (this.onspeechend) this.onspeechend();
-    var url = '/api/voice/transcribe?siteId=' + encodeURIComponent(SITE_ID) + (conversationId ? '&conversationId=' + encodeURIComponent(conversationId) : '');
+    var url = '/api/voice/transcribe?siteId=' + encodeURIComponent(SITE_ID) + (conversationId ? '&conversationId=' + encodeURIComponent(conversationId) : '') +
+      (lastBotLine ? '&hint=' + encodeURIComponent(lastBotLine.slice(0, 280)) : '');
     fetch(url, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: encodeWav(frames, rate, 16000) })
       .then(function (res) {
         return res.json().catch(function () { return {}; }).then(function (data) { return { ok: res.ok, status: res.status, data: data }; });
@@ -717,6 +751,73 @@
     return new Blob([view.buffer], { type: 'audio/wav' });
   }
 
+  // ---- talking over the assistant ----
+  // While it speaks in a call, the mic keeps listening. The visitor starting to
+  // talk first turns the voice down; if they keep talking it stops and their
+  // words (from the start, nothing lost) become the next turn - like a phone
+  // call. Echo cancellation keeps the assistant from hearing itself, and the
+  // bar is raised while it is loud in case the speakers leak into the mic.
+  var DUCK_AFTER_MS = 120;   // voice detected this long: turn the assistant down
+  var BARGE_IN_MS = 380;     // still talking after this long: stop it, it's their turn
+  var BARGE_IN_BROWSER_MS = 550; // browser voice can't be turned down or echo-cancelled as well
+  function watchBargeIn(token) {
+    if (!CAN_RECORD || !callMode) return;
+    openMic().then(function () {
+      if (token !== speakToken || !speechLive || !callMode) return;
+      var ctx = getAudioCtx();
+      var rate = ctx.sampleRate;
+      var preroll = [];
+      var floor = -1;
+      var loudMs = 0, quietMs = 0, ducked = false;
+      function duck(v) {
+        if (ttsGain) { try { ttsGain.gain.setTargetAtTime(v, ctx.currentTime, 0.04); } catch (e) {} }
+      }
+      var handler = function (data) {
+        if (token !== speakToken || !speechLive || !callMode) {
+          if (micHandler === handler) micHandler = null;
+          if (ducked) duck(1);
+          return;
+        }
+        if (contactOpen() || typingInCall()) return;
+        var chunk = new Float32Array(data);
+        var ms = chunk.length / rate * 1000;
+        var sum = 0;
+        for (var i = 0; i < chunk.length; i++) sum += chunk[i] * chunk[i];
+        var rms = Math.sqrt(sum / chunk.length);
+        preroll.push(chunk);
+        if (preroll.length > 16) preroll.shift(); // ~0.7 s, so their first word isn't cut
+        if (floor < 0) floor = Math.min(rms, 0.02);
+        var browserVoice = !ttsSources.length && !!(synth && synth.speaking);
+        var echoGuard = ttsSources.length ? ttsLevel() / 5 * 0.4 : 0; // what may leak back from the speakers
+        var threshold = Math.max(browserVoice ? 0.05 : 0.03, floor * 3, echoGuard);
+        if (rms > threshold) { loudMs += ms; quietMs = 0; }
+        else {
+          quietMs += ms;
+          floor = floor * 0.95 + rms * 0.05;
+          if (quietMs > 250) loudMs = 0; // a cough or a bump, not speech
+        }
+        if (!ducked && loudMs >= DUCK_AFTER_MS) { ducked = true; duck(0.2); }
+        else if (ducked && !loudMs && quietMs > 350) { ducked = false; duck(1); }
+        if (loudMs >= (browserVoice ? BARGE_IN_BROWSER_MS : BARGE_IN_MS)) {
+          micHandler = null;
+          bargeIn({ frames: preroll, floor: floor });
+        }
+      };
+      micHandler = handler;
+    }, function () {});
+  }
+  function bargeIn(initial) {
+    console.log('[voice] visitor talked over the assistant: listening');
+    stopSpeaking();
+    if (!callMode) return;
+    if (elCallLive) elCallLive.textContent = '';
+    callRetry = 0;
+    if (recognition === serverRecognition && serverRecognition.state === 'idle') {
+      callState = 'listening';
+      try { serverRecognition.start(initial); } catch (e) { callListen(); }
+    } else callListen();
+  }
+
   // ---------- speech recognition ----------
   var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   var recognition = null;
@@ -731,7 +832,7 @@
   // The visitor's turn ends only after this much silence. Recognition runs in
   // continuous mode, so short pauses mid-sentence (to think or breathe) no
   // longer cut them off and send half a sentence.
-  var TURN_SILENCE_MS = 1000;
+  var TURN_SILENCE_MS = 800;
   var silenceTimer = 0;
   // Always listen in English: following the browser's UI language (e.g. Urdu)
   // turned spoken English into nonsense. ?voiceLang=en-IN etc. overrides it.
@@ -952,6 +1053,7 @@
     setCaption('');
     stopSpeaking();
     try { recognition.abort(); } catch (e) {}
+    closeMic();
   }
 
   elCall.addEventListener('click', function () { callMode ? exitCall() : enterCall(); });
@@ -973,7 +1075,11 @@
     try { localStorage.setItem(MUTE_KEY, muted ? '1' : '0'); } catch (e) {}
     document.body.classList.toggle('pb-muted', muted);
     if (elCallMute) elCallMute.classList.toggle('pb-on', muted);
-    if (muted) stopSpeaking();
+    if (muted && speechLive) {
+      stopSpeaking();
+      // Muted mid-reply in a call: carry on listening instead of waiting forever.
+      if (callMode && callState === 'speaking' && !contactOpen()) { setCallStatus('Listening…'); callListen(); }
+    }
   }
   elMute.addEventListener('click', function () { setMuted(!muted); });
 

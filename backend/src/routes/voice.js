@@ -72,9 +72,10 @@ router.post(
     if (!(await getCompany(str(req.query.siteId, 80)))) return res.status(404).json({ error: 'This chatbot is not set up yet.' });
 
     // The assistant's last question helps Gemini with names, emails and numbers.
-    let hint = null;
+    // The chat window sends it along (saves a database lookup); older pages don't.
+    let hint = str(req.query.hint, 300);
     const conversationId = str(req.query.conversationId, 64);
-    if (conversationId) {
+    if (!hint && conversationId) {
       const c = await Conversation.findOne({ publicId: conversationId }).select({ messages: { $slice: -1 } }).lean().catch(() => null);
       const last = c?.messages?.[0];
       if (last?.role === 'assistant') hint = last.content.split('\n').filter(Boolean).pop();

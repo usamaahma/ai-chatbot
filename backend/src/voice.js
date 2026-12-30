@@ -24,6 +24,12 @@ function usable(models) {
   const ok = models.filter((m) => !(coolUntil.get(m) > now));
   return ok.length ? ok : models; // all cooling down: try them anyway
 }
+// Like usable(), but an empty list when every model is out of quota: the
+// visitor's browser then switches to its own voice at once instead of waiting.
+function available(models) {
+  const now = Date.now();
+  return models.filter((m) => !(coolUntil.get(m) > now));
+}
 function noteFailure(model, err) {
   if (err?.status !== 429) return;
   const m = /retry in (?:(\d+)h)?(?:(\d+)m)?([\d.]+)s/i.exec(String(err.message || ''));
@@ -42,7 +48,9 @@ const enabled = () => process.env.VOICE_ENGINE !== 'browser' && !!process.env.GE
  */
 async function synthesize(text, onChunk, { signal } = {}) {
   let lastErr;
-  for (const model of usable(TTS_MODELS)) {
+  const models = available(TTS_MODELS);
+  if (!models.length) throw Object.assign(new Error('Every voice model is out of quota for now'), { status: 429 });
+  for (const model of models) {
     let sent = false;
     try {
       const stream = await ai.models.generateContentStream({
@@ -80,6 +88,7 @@ async function synthesize(text, onChunk, { signal } = {}) {
  * Speech to text. `audio` is a WAV buffer; `hint` is the assistant's last
  * question, which helps with names, emails, numbers and box sizes.
  */
+const HEDGE_MS = 2200;
 async function transcribe(audio, { hint } = {}) {
   const prompt = [
     'Transcribe what the customer says in this recording, exactly, in English.',
@@ -90,24 +99,56 @@ async function transcribe(audio, { hint } = {}) {
     'Output only the transcript, no quotes or notes.',
   ].filter(Boolean).join('\n');
 
-  let lastErr;
-  // Usually ~1.5 s; give up on a slow attempt quickly and ask the next model.
-  for (const [i, model] of usable(STT_MODELS).entries()) {
-    try {
-      const thinkingConfig = /gemini-3\.[5-9]|gemini-[4-9]/.test(model) ? { thinkingLevel: 'minimal' } : { thinkingBudget: 0 };
-      const res = await ai.models.generateContent({
-        model,
-        contents: [{ parts: [{ inlineData: { mimeType: 'audio/wav', data: audio.toString('base64') } }, { text: prompt }] }],
-        config: { temperature: 0, maxOutputTokens: 400, thinkingConfig, abortSignal: AbortSignal.timeout(i === 0 ? 5000 : 9000) },
+  // Usually ~1.5 s, but a call sometimes hangs for 5-10 s. If the first model
+  // hasn't answered after HEDGE_MS, ask the next one too and take whichever
+  // answers first (the other is cancelled).
+  const models = usable(STT_MODELS);
+  const ctrls = [];
+  const attempt = (model) => {
+    const ctrl = new AbortController();
+    ctrls.push(ctrl);
+    let timedOut = false;
+    const limit = setTimeout(() => { timedOut = true; ctrl.abort(); }, 9000);
+    const thinkingConfig = /gemini-3\.[5-9]|gemini-[4-9]/.test(model) ? { thinkingLevel: 'minimal' } : { thinkingBudget: 0 };
+    return ai.models.generateContent({
+      model,
+      contents: [{ parts: [{ inlineData: { mimeType: 'audio/wav', data: audio.toString('base64') } }, { text: prompt }] }],
+      config: { temperature: 0, maxOutputTokens: 400, thinkingConfig, abortSignal: ctrl.signal },
+    }).then(
+      (res) => { clearTimeout(limit); return String(res.text || '').replace(/^["'\s]+|["'\s]+$/g, '').trim(); },
+      (err) => {
+        clearTimeout(limit);
+        if (!ctrl.signal.aborted || timedOut) {
+          noteFailure(model, err);
+          console.warn(`STT ${model} failed:`, err.status === 429 ? 'quota exceeded (429), skipping it for a while' : String(err.message).slice(0, 160));
+        }
+        throw err;
+      }
+    );
+  };
+
+  return new Promise((resolve, reject) => {
+    let next = 0, running = 0, done = false, lastErr, timer;
+    const launch = () => {
+      if (done || next >= models.length) return;
+      running++;
+      attempt(models[next++]).then((text) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        ctrls.forEach((c) => c.abort());
+        resolve(text);
+      }, (err) => {
+        lastErr = err;
+        running--;
+        if (done) return;
+        if (next < models.length) { clearTimeout(timer); launch(); } // failed: try the next one now
+        else if (!running) { done = true; reject(lastErr || new Error('No speech-to-text model available')); }
       });
-      return String(res.text || '').replace(/^["'\s]+|["'\s]+$/g, '').trim();
-    } catch (err) {
-      lastErr = err;
-      noteFailure(model, err);
-      console.warn(`STT ${model} failed:`, err.status === 429 ? 'quota exceeded (429), skipping it for a while' : String(err.message).slice(0, 160));
-    }
-  }
-  throw lastErr || new Error('No speech-to-text model available');
+      if (next < models.length) timer = setTimeout(launch, HEDGE_MS);
+    };
+    launch();
+  });
 }
 
 module.exports = { enabled, synthesize, transcribe, TTS_SAMPLE_RATE, TTS_VOICE };
